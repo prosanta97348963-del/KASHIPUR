@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import { Product, SalesBoy, Order, CompanySettings, CurrentDraft, OrderStatus } from './types';
 import { StorageService } from './utils/storage';
 import { SupabaseService } from './services/supabaseService';
@@ -15,12 +15,17 @@ import { OrderSummaryStep } from './components/OrderSummaryStep';
 import { OrderConfirmationModal } from './components/OrderConfirmationModal';
 import { OrderSuccessStep } from './components/OrderSuccessStep';
 import { OrderHistoryView } from './components/OrderHistoryView';
-import { AdminSection } from './components/AdminSection';
 import { LoginModal } from './components/LoginModal';
 import { AdminAccessModal } from './components/AdminAccessModal';
 import { InstallAppModal } from './components/InstallAppModal';
+import { SupabaseSetupModal } from './components/SupabaseSetupModal';
 import { usePWAInstall } from './hooks/usePWAInstall';
-import { Smartphone, Lock } from 'lucide-react';
+import { getSupabaseConfig } from './lib/supabase';
+import { Smartphone, Lock, Loader2 } from 'lucide-react';
+
+const AdminSection = React.lazy(() =>
+  import('./components/AdminSection').then((m) => ({ default: m.AdminSection }))
+);
 
 export default function App() {
   // Navigation tabs: 'order' | 'history' | 'admin'
@@ -39,9 +44,12 @@ export default function App() {
   // Supabase Cloud State
   const [supabaseConnected, setSupabaseConnected] = useState<boolean>(false);
 
-  // Security: Admin Authentication State (Strictly decoupled from Salesman login)
+  // Security: Admin Authentication State (Strictly decoupled from Salesman login, held in memory only)
   const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(false);
+  const [adminPinSession, setAdminPinSession] = useState<string>('');
   const [isAccessAdminModalOpen, setIsAccessAdminModalOpen] = useState<boolean>(false);
+  const productsRef = useRef<Product[]>(products);
+  productsRef.current = products;
 
   // Order Submission State
   const [isSubmittingOrder, setIsSubmittingOrder] = useState<boolean>(false);
@@ -64,47 +72,60 @@ export default function App() {
   const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
   const [isConfirmModalOpen, setIsConfirmModalOpen] = useState(false);
   const [isInstallModalOpen, setIsInstallModalOpen] = useState(false);
+  const [isSupabaseModalOpen, setIsSupabaseModalOpen] = useState(false);
+  const [dismissedCloudBanner, setDismissedCloudBanner] = useState(false);
 
   // Android PWA / APK install hook
   const { isInstallable, isInstalled, triggerInstall } = usePWAInstall();
 
   // Sync with Supabase Cloud Database with Safe Reconcile (never overwrites pending local orders)
   const syncWithSupabase = useCallback(async () => {
+    const sbConfig = getSupabaseConfig();
+    if (!sbConfig.isConfigured) {
+      setSupabaseConnected(false);
+      return;
+    }
     try {
       const conn = await SupabaseService.testConnection();
       if (conn.success && conn.tablesExist) {
         setSupabaseConnected(true);
 
-        // 1. Fetch remote products
+        // 1. Fetch remote active products (read-only for anonymous clients)
+        let activeCatalog = StorageService.getProducts();
         const remoteProds = await SupabaseService.getProducts();
         const hasLegacyDemo = remoteProds && remoteProds.some((p) => p.id === 'prod-1' || p.name.includes('Parle-G'));
         if (remoteProds && remoteProds.length > 0 && !hasLegacyDemo) {
+          activeCatalog = remoteProds;
           setProducts(remoteProds);
           StorageService.saveProducts(remoteProds);
-        } else {
-          // Seed official catalog if cloud table is empty
-          const localProds = StorageService.getProducts();
-          for (const p of localProds) {
-            await SupabaseService.upsertProduct(p);
-          }
         }
 
-        // 2. Fetch remote sales boys
-        const remoteBoys = await SupabaseService.getSalesBoys();
+        // 2. Fetch remote public sales staff (without PINs)
+        const remoteBoys = await SupabaseService.getPublicSalesBoys();
         if (remoteBoys && remoteBoys.length > 0) {
           setSalesBoys(remoteBoys);
           StorageService.saveSalesBoys(remoteBoys);
-        } else {
-          const localBoys = StorageService.getSalesBoys();
-          for (const b of localBoys) {
-            await SupabaseService.upsertSalesBoy(b);
-          }
         }
 
-        // 3. Sync any pending offline orders
-        await SupabaseService.syncPendingOrders(StorageService.getProducts());
+        // 3. Fetch public company settings (without admin_pin)
+        const remoteSettings = await SupabaseService.getPublicSettings();
+        if (remoteSettings) {
+          setSettings((prev) => {
+            const merged = {
+              ...prev,
+              companyName: remoteSettings.companyName || prev.companyName,
+              whatsappNumber: remoteSettings.whatsappNumber || prev.whatsappNumber,
+              currency: remoteSettings.currency || prev.currency,
+            };
+            StorageService.saveSettings(merged);
+            return merged;
+          });
+        }
 
-        // 4. Fetch remote orders and safely merge with local pending orders
+        // 4. Sync any pending offline orders (deduplicated & idempotent)
+        await SupabaseService.syncPendingOrders(activeCatalog);
+
+        // 5. Fetch remote orders and safely merge with local pending orders
         const remoteOrders = await SupabaseService.getOrders();
         if (remoteOrders) {
           const pendingOrders = StorageService.getPendingOrders();
@@ -117,7 +138,7 @@ export default function App() {
           setOrders(merged);
           StorageService.saveOrders(merged);
         }
-      } else if (conn.success && !conn.tablesExist) {
+      } else {
         setSupabaseConnected(false);
       }
     } catch (err) {
@@ -171,47 +192,65 @@ export default function App() {
   // Automatically retry pending offline orders when network connection is restored
   useEffect(() => {
     const handleOnline = () => {
-      SupabaseService.syncPendingOrders(products).then(() => {
-        setOrders(StorageService.getOrders());
-      }).catch(() => {});
+      syncWithSupabase().catch(() => {
+        SupabaseService.syncPendingOrders(productsRef.current)
+          .then(() => {
+            setOrders(StorageService.getOrders());
+          })
+          .catch(() => {});
+      });
     };
 
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
-  }, [products]);
+  }, [syncWithSupabase]);
 
   // Compute active item count for badge
   const draftItemCount = Object.values(draft.selectedQuantities).filter((q) => q > 0).length;
 
-  // Handlers for Products Master
+  // Handlers for Products Master (verified via Admin PIN RPC)
   const handleAddProduct = (prodData: Omit<Product, 'id'>) => {
     const added = StorageService.addProduct(prodData);
     setProducts(StorageService.getProducts());
-    SupabaseService.upsertProduct(added).catch(() => {});
+    if (adminPinSession) {
+      SupabaseService.upsertProduct(added, adminPinSession).catch(() => {});
+    }
   };
 
   const handleUpdateProduct = (updated: Product) => {
     StorageService.updateProduct(updated);
     setProducts(StorageService.getProducts());
-    SupabaseService.upsertProduct(updated).catch(() => {});
+    if (adminPinSession) {
+      SupabaseService.upsertProduct(updated, adminPinSession).catch(() => {});
+    }
   };
 
   const handleDeleteProduct = (id: string) => {
     StorageService.deleteProduct(id);
     setProducts(StorageService.getProducts());
-    SupabaseService.deleteProduct(id).catch(() => {});
+    if (adminPinSession) {
+      SupabaseService.deleteProduct(id, adminPinSession).catch(() => {});
+    }
   };
 
-  // Handlers for Sales Staff & Settings
-  const handleSaveSettings = (newSettings: CompanySettings) => {
+  // Handlers for Sales Staff & Settings (verified via Admin PIN RPC)
+  const handleSaveSettings = async (newSettings: CompanySettings, newAdminPin?: string) => {
     StorageService.saveSettings(newSettings);
     setSettings(newSettings);
+    if (adminPinSession) {
+      const res = await SupabaseService.updateCompanySettings(newSettings, adminPinSession, newAdminPin);
+      if (res.success && newAdminPin) {
+        setAdminPinSession(newAdminPin);
+      }
+    }
   };
 
   const handleAddSalesBoy = (boyData: Omit<SalesBoy, 'id'>) => {
     const added = StorageService.addSalesBoy(boyData);
     setSalesBoys(StorageService.getSalesBoys());
-    SupabaseService.upsertSalesBoy(added).catch(() => {});
+    if (adminPinSession) {
+      SupabaseService.upsertSalesBoy(added, adminPinSession).catch(() => {});
+    }
   };
 
   const handleUpdateSalesBoy = (updated: SalesBoy) => {
@@ -221,7 +260,9 @@ export default function App() {
       setCurrentSalesBoy(updated);
       StorageService.setCurrentSalesBoy(updated);
     }
-    SupabaseService.upsertSalesBoy(updated).catch(() => {});
+    if (adminPinSession) {
+      SupabaseService.upsertSalesBoy(updated, adminPinSession).catch(() => {});
+    }
   };
 
   const handleDeleteSalesBoy = (id: string) => {
@@ -231,7 +272,9 @@ export default function App() {
       setCurrentSalesBoy(null);
       StorageService.setCurrentSalesBoy(null);
     }
-    SupabaseService.deleteSalesBoy(id).catch(() => {});
+    if (adminPinSession) {
+      SupabaseService.deleteSalesBoy(id, adminPinSession).catch(() => {});
+    }
   };
 
   const handleSelectSalesBoy = (sb: SalesBoy) => {
@@ -253,6 +296,7 @@ export default function App() {
 
   const handleExitAdmin = () => {
     setIsAdminAuthenticated(false);
+    setAdminPinSession('');
     setCurrentTab('order');
   };
 
@@ -408,9 +452,13 @@ export default function App() {
   };
 
   const handleUpdateOrderStatus = (orderId: string, status: OrderStatus) => {
+    if (!isAdminAuthenticated || !adminPinSession) {
+      setIsAccessAdminModalOpen(true);
+      return;
+    }
     StorageService.updateOrderStatus(orderId, status);
     setOrders(StorageService.getOrders());
-    SupabaseService.updateOrderStatus(orderId, status).catch(() => {});
+    SupabaseService.updateOrderStatus(orderId, status, adminPinSession).catch(() => {});
   };
 
   const handleRetrySyncOrder = async (order: Order) => {
@@ -464,7 +512,40 @@ export default function App() {
         isAdminAuthenticated={isAdminAuthenticated}
         onExitAdmin={handleExitAdmin}
         onOpenInstallModal={() => setIsInstallModalOpen(true)}
+        onOpenSupabaseModal={() => setIsSupabaseModalOpen(true)}
+        supabaseConnected={supabaseConnected}
       />
+
+      {/* Cloud Sync Offline / Setup Banner (Non-blocking) */}
+      {!supabaseConnected && !dismissedCloudBanner && (
+        <div className="bg-amber-500/15 border-b border-amber-300 px-3.5 py-2 text-xs text-amber-900 flex items-center justify-between">
+          <div className="flex items-center space-x-2 truncate mr-2">
+            <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0 animate-pulse" />
+            <span className="truncate font-medium">
+              {!getSupabaseConfig().isConfigured
+                ? getSupabaseConfig().error || 'Offline Mode: Supabase cloud not configured. Orders saved on device.'
+                : 'Offline Mode: Connecting to cloud... Orders saved locally.'}
+            </span>
+          </div>
+          <div className="flex items-center space-x-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setIsSupabaseModalOpen(true)}
+              className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-[11px] transition-colors shadow-2xs"
+            >
+              Connect Cloud
+            </button>
+            <button
+              type="button"
+              onClick={() => setDismissedCloudBanner(true)}
+              className="text-amber-800 hover:text-amber-950 p-1 text-xs font-bold"
+              title="Dismiss"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main App Content View */}
       <main className="flex-1 w-full">
@@ -534,28 +615,40 @@ export default function App() {
             onStartNewOrder={handleStartNewOrder}
             onRetrySyncOrder={handleRetrySyncOrder}
             onSyncAllPending={handleSyncAllPending}
+            isAdminAuthenticated={isAdminAuthenticated}
+            onRequestAdmin={() => setIsAccessAdminModalOpen(true)}
           />
         )}
 
-        {/* Admin Section: STRICTLY protected by isAdminAuthenticated */}
+        {/* Admin Section: STRICTLY protected by isAdminAuthenticated & lazy-loaded */}
         {currentTab === 'admin' && isAdminAuthenticated && (
-          <AdminSection
-            products={products}
-            onAddProduct={handleAddProduct}
-            onUpdateProduct={handleUpdateProduct}
-            onDeleteProduct={handleDeleteProduct}
-            settings={settings}
-            onSaveSettings={handleSaveSettings}
-            salesBoys={salesBoys}
-            onAddSalesBoy={handleAddSalesBoy}
-            onUpdateSalesBoy={handleUpdateSalesBoy}
-            onDeleteSalesBoy={handleDeleteSalesBoy}
-            onResetAllData={handleResetAllData}
-            allOrdersCount={orders.length}
-            onSyncWithSupabase={syncWithSupabase}
-            onExitAdmin={handleExitAdmin}
-            onReloadCatalog={handleReloadCatalog}
-          />
+          <Suspense
+            fallback={
+              <div className="max-w-md mx-auto p-8 flex items-center justify-center space-x-2 text-xs text-gray-500">
+                <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+                <span>Loading Admin Panel...</span>
+              </div>
+            }
+          >
+            <AdminSection
+              products={products}
+              onAddProduct={handleAddProduct}
+              onUpdateProduct={handleUpdateProduct}
+              onDeleteProduct={handleDeleteProduct}
+              settings={settings}
+              onSaveSettings={handleSaveSettings}
+              salesBoys={salesBoys}
+              onAddSalesBoy={handleAddSalesBoy}
+              onUpdateSalesBoy={handleUpdateSalesBoy}
+              onDeleteSalesBoy={handleDeleteSalesBoy}
+              onResetAllData={handleResetAllData}
+              allOrdersCount={orders.length}
+              adminPin={adminPinSession}
+              onSyncWithSupabase={syncWithSupabase}
+              onExitAdmin={handleExitAdmin}
+              onReloadCatalog={handleReloadCatalog}
+            />
+          </Suspense>
         )}
       </main>
 
@@ -602,9 +695,18 @@ export default function App() {
       <AdminAccessModal
         isOpen={isAccessAdminModalOpen}
         onClose={() => setIsAccessAdminModalOpen(false)}
-        onSuccess={() => {
+        onSuccess={(verifiedPin) => {
+          setAdminPinSession(verifiedPin);
           setIsAdminAuthenticated(true);
           setCurrentTab('admin');
+          SupabaseService.adminListSalesBoys(verifiedPin)
+            .then((list) => {
+              if (list && list.length > 0) {
+                setSalesBoys(list);
+                StorageService.saveSalesBoys(list);
+              }
+            })
+            .catch(() => {});
         }}
         correctPin={settings.adminPin || '9999'}
       />
@@ -636,6 +738,16 @@ export default function App() {
         isInstallable={isInstallable}
         triggerInstall={triggerInstall}
         isInstalled={isInstalled}
+      />
+
+      {/* Supabase Cloud Connection & Setup Modal */}
+      <SupabaseSetupModal
+        isOpen={isSupabaseModalOpen}
+        onClose={() => setIsSupabaseModalOpen(false)}
+        onConnected={() => {
+          syncWithSupabase();
+          setIsSupabaseModalOpen(false);
+        }}
       />
     </div>
   );

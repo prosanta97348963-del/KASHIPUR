@@ -1,8 +1,13 @@
-import React, { useState } from 'react';
+import React, { Suspense, useState } from 'react';
 import { Product, CompanySettings, SalesBoy } from '../types';
-import { ProductMasterView } from './ProductMasterView';
-import { AdminSettingsView } from './AdminSettingsView';
-import { Package, SlidersHorizontal, Lock, LogOut, Shield } from 'lucide-react';
+import { Package, SlidersHorizontal, LogOut, Shield, Loader2 } from 'lucide-react';
+
+const ProductMasterView = React.lazy(() =>
+  import('./ProductMasterView').then((m) => ({ default: m.ProductMasterView }))
+);
+const AdminSettingsView = React.lazy(() =>
+  import('./AdminSettingsView').then((m) => ({ default: m.AdminSettingsView }))
+);
 
 interface AdminSectionProps {
   products: Product[];
@@ -10,13 +15,14 @@ interface AdminSectionProps {
   onUpdateProduct: (product: Product) => void;
   onDeleteProduct: (id: string) => void;
   settings: CompanySettings;
-  onSaveSettings: (settings: CompanySettings) => void;
+  onSaveSettings: (settings: CompanySettings, newAdminPin?: string) => Promise<void> | void;
   salesBoys: SalesBoy[];
   onAddSalesBoy: (boy: Omit<SalesBoy, 'id'>) => void;
   onUpdateSalesBoy: (boy: SalesBoy) => void;
   onDeleteSalesBoy: (id: string) => void;
   onResetAllData: () => void;
   allOrdersCount: number;
+  adminPin: string;
   onSyncWithSupabase?: () => Promise<void>;
   onExitAdmin?: () => void;
   onReloadCatalog?: () => void;
@@ -35,6 +41,7 @@ export const AdminSection: React.FC<AdminSectionProps> = ({
   onDeleteSalesBoy,
   onResetAllData,
   allOrdersCount,
+  adminPin,
   onSyncWithSupabase,
   onExitAdmin,
   onReloadCatalog,
@@ -94,29 +101,39 @@ export const AdminSection: React.FC<AdminSectionProps> = ({
         </button>
       </div>
 
-      {activeSubTab === 'products' ? (
-        <ProductMasterView
-          products={products}
-          onAddProduct={onAddProduct}
-          onUpdateProduct={onUpdateProduct}
-          onDeleteProduct={onDeleteProduct}
-          companySettings={settings}
-          onReloadCatalog={onReloadCatalog}
-        />
-      ) : (
-        <AdminSettingsView
-          settings={settings}
-          onSaveSettings={onSaveSettings}
-          salesBoys={salesBoys}
-          onAddSalesBoy={onAddSalesBoy}
-          onUpdateSalesBoy={onUpdateSalesBoy}
-          onDeleteSalesBoy={onDeleteSalesBoy}
-          onResetAllData={onResetAllData}
-          allProductsCount={products.length}
-          allOrdersCount={allOrdersCount}
-          onSyncWithSupabase={onSyncWithSupabase}
-        />
-      )}
+      <Suspense
+        fallback={
+          <div className="p-8 bg-white rounded-2xl border border-gray-200 flex items-center justify-center space-x-2 text-xs text-gray-500">
+            <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+            <span>Loading admin tools...</span>
+          </div>
+        }
+      >
+        {activeSubTab === 'products' ? (
+          <ProductMasterView
+            products={products}
+            onAddProduct={onAddProduct}
+            onUpdateProduct={onUpdateProduct}
+            onDeleteProduct={onDeleteProduct}
+            companySettings={settings}
+            onReloadCatalog={onReloadCatalog}
+          />
+        ) : (
+          <AdminSettingsView
+            settings={settings}
+            onSaveSettings={onSaveSettings}
+            salesBoys={salesBoys}
+            onAddSalesBoy={onAddSalesBoy}
+            onUpdateSalesBoy={onUpdateSalesBoy}
+            onDeleteSalesBoy={onDeleteSalesBoy}
+            onResetAllData={onResetAllData}
+            allProductsCount={products.length}
+            allOrdersCount={allOrdersCount}
+            adminPin={adminPin}
+            onSyncWithSupabase={onSyncWithSupabase}
+          />
+        )}
+      </Suspense>
     </div>
   );
 };

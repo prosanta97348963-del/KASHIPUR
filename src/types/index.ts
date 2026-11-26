@@ -11,7 +11,7 @@ export interface SalesBoy {
   id: string;
   name: string;
   mobile: string;
-  pin: string;
+  pin?: string;
   active: boolean;
 }
 

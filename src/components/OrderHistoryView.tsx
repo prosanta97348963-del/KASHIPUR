@@ -27,6 +27,8 @@ interface OrderHistoryViewProps {
   onStartNewOrder: () => void;
   onRetrySyncOrder?: (order: Order) => Promise<void>;
   onSyncAllPending?: () => Promise<void>;
+  isAdminAuthenticated?: boolean;
+  onRequestAdmin?: () => void;
 }
 
 export const OrderHistoryView: React.FC<OrderHistoryViewProps> = ({
@@ -36,6 +38,8 @@ export const OrderHistoryView: React.FC<OrderHistoryViewProps> = ({
   onStartNewOrder,
   onRetrySyncOrder,
   onSyncAllPending,
+  isAdminAuthenticated = false,
+  onRequestAdmin,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'All' | OrderStatus | 'PendingSync'>('All');
@@ -238,19 +242,32 @@ export const OrderHistoryView: React.FC<OrderHistoryViewProps> = ({
                       </span>
                     )}
 
-                    {/* Status Dropdown */}
-                    <select
-                      value={order.status}
-                      onChange={(e) => onUpdateStatus(order.id, e.target.value as OrderStatus)}
-                      className={`text-[11px] font-bold px-2 py-0.5 rounded-full border cursor-pointer focus:outline-hidden ${getStatusBadge(
-                        order.status
-                      )}`}
-                    >
-                      <option value="Confirmed">Confirmed</option>
-                      <option value="Completed">Completed</option>
-                      <option value="Pending">Pending</option>
-                      <option value="Cancelled">Cancelled</option>
-                    </select>
+                    {/* Status Dropdown (Admin Only) */}
+                    {isAdminAuthenticated ? (
+                      <select
+                        value={order.status}
+                        onChange={(e) => onUpdateStatus(order.id, e.target.value as OrderStatus)}
+                        className={`text-[11px] font-bold px-2 py-0.5 rounded-full border cursor-pointer focus:outline-hidden ${getStatusBadge(
+                          order.status
+                        )}`}
+                      >
+                        <option value="Confirmed">Confirmed</option>
+                        <option value="Completed">Completed</option>
+                        <option value="Pending">Pending</option>
+                        <option value="Cancelled">Cancelled</option>
+                      </select>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onRequestAdmin && onRequestAdmin()}
+                        className={`text-[11px] font-bold px-2 py-0.5 rounded-full border cursor-pointer ${getStatusBadge(
+                          order.status
+                        )}`}
+                        title="Admin PIN required to change order status"
+                      >
+                        {order.status}
+                      </button>
+                    )}
                   </div>
                 </div>
 

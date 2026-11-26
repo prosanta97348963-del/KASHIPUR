@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
-import { Lock, X, ShieldAlert, ArrowRight, ShieldCheck } from 'lucide-react';
+import { SupabaseService } from '../services/supabaseService';
+import { Lock, X, ShieldAlert, ArrowRight, Loader2 } from 'lucide-react';
 
 interface AdminAccessModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSuccess: () => void;
+  onSuccess: (verifiedPin: string) => void;
   correctPin: string;
 }
 
@@ -16,36 +17,49 @@ export const AdminAccessModal: React.FC<AdminAccessModalProps> = ({
 }) => {
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
+  const [isVerifying, setIsVerifying] = useState(false);
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
 
-    const targetPin = (correctPin || '9999').trim();
+    const cleanPin = pin.trim();
+    if (cleanPin.length < 4) return;
 
-    if (pin.trim() === targetPin) {
+    setIsVerifying(true);
+    try {
+      const result = await SupabaseService.verifyAdminPin(cleanPin, correctPin);
+      if (result.success) {
+        setPin('');
+        setError('');
+        onSuccess(cleanPin);
+        onClose();
+      } else {
+        setError(result.message || 'Access Denied: Incorrect Admin PIN.');
+        setPin('');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Unable to verify Admin PIN.');
       setPin('');
-      setError('');
-      onSuccess();
-      onClose();
-    } else {
-      setError('Access Denied: Incorrect Admin PIN.');
-      setPin('');
+    } finally {
+      setIsVerifying(false);
     }
   };
 
   const handleKeyPress = (num: string) => {
-    if (pin.length < 6) {
+    if (!isVerifying && pin.length < 6) {
       setPin((prev) => prev + num);
       setError('');
     }
   };
 
   const handleDelete = () => {
-    setPin((prev) => prev.slice(0, -1));
-    setError('');
+    if (!isVerifying) {
+      setPin((prev) => prev.slice(0, -1));
+      setError('');
+    }
   };
 
   return (
@@ -103,6 +117,7 @@ export const AdminAccessModal: React.FC<AdminAccessModalProps> = ({
               }}
               placeholder="••••"
               autoFocus
+              disabled={isVerifying}
               className="w-full text-center tracking-[0.5em] font-mono text-xl py-2 border-b-2 border-gray-300 focus:border-emerald-600 focus:outline-hidden bg-transparent"
             />
           </div>
@@ -113,6 +128,7 @@ export const AdminAccessModal: React.FC<AdminAccessModalProps> = ({
               <button
                 key={digit}
                 type="button"
+                disabled={isVerifying}
                 onClick={() => handleKeyPress(digit)}
                 className="h-12 rounded-xl bg-gray-50 hover:bg-gray-100 active:bg-gray-200 text-gray-900 font-bold text-lg flex items-center justify-center shadow-2xs border border-gray-200 transition-all active:scale-95"
               >
@@ -121,6 +137,7 @@ export const AdminAccessModal: React.FC<AdminAccessModalProps> = ({
             ))}
             <button
               type="button"
+              disabled={isVerifying}
               onClick={() => setPin('')}
               className="h-12 rounded-xl text-gray-500 hover:text-gray-800 text-xs font-bold flex items-center justify-center"
             >
@@ -128,6 +145,7 @@ export const AdminAccessModal: React.FC<AdminAccessModalProps> = ({
             </button>
             <button
               type="button"
+              disabled={isVerifying}
               onClick={() => handleKeyPress('0')}
               className="h-12 rounded-xl bg-gray-50 hover:bg-gray-100 active:bg-gray-200 text-gray-900 font-bold text-lg flex items-center justify-center shadow-2xs border border-gray-200 transition-all active:scale-95"
             >
@@ -135,6 +153,7 @@ export const AdminAccessModal: React.FC<AdminAccessModalProps> = ({
             </button>
             <button
               type="button"
+              disabled={isVerifying}
               onClick={handleDelete}
               className="h-12 rounded-xl text-gray-600 hover:text-rose-600 text-xs font-bold flex items-center justify-center"
             >
@@ -144,15 +163,24 @@ export const AdminAccessModal: React.FC<AdminAccessModalProps> = ({
 
           <button
             type="submit"
-            disabled={pin.length < 4}
+            disabled={isVerifying || pin.length < 4}
             className={`w-full py-3.5 px-4 rounded-xl font-extrabold text-sm flex items-center justify-center space-x-2 shadow-md transition-all ${
-              pin.length >= 4
+              !isVerifying && pin.length >= 4
                 ? 'bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white active:scale-98'
                 : 'bg-gray-200 text-gray-400 cursor-not-allowed'
             }`}
           >
-            <span>Verify & Open Admin</span>
-            <ArrowRight className="w-4 h-4" />
+            {isVerifying ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Verifying PIN...</span>
+              </>
+            ) : (
+              <>
+                <span>Verify & Open Admin</span>
+                <ArrowRight className="w-4 h-4" />
+              </>
+            )}
           </button>
         </form>
       </div>

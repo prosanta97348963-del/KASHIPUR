@@ -1,10 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { CompanySettings, SalesBoy, Product } from '../types';
+import { CompanySettings, SalesBoy } from '../types';
 import { sanitizeWhatsAppPhone } from '../utils/whatsapp';
 import { SupabaseService, SUPABASE_SQL_SCHEMA } from '../services/supabaseService';
 import { getSupabaseConfig, saveSupabaseConfig } from '../lib/supabase';
 import {
-  Settings,
   Phone,
   Building,
   User,
@@ -12,7 +11,6 @@ import {
   Plus,
   Edit2,
   Trash2,
-  ShieldCheck,
   Database,
   Check,
   Copy,
@@ -26,7 +24,7 @@ import {
 
 interface AdminSettingsViewProps {
   settings: CompanySettings;
-  onSaveSettings: (settings: CompanySettings) => void;
+  onSaveSettings: (settings: CompanySettings, newAdminPin?: string) => Promise<void> | void;
   salesBoys: SalesBoy[];
   onAddSalesBoy: (boy: Omit<SalesBoy, 'id'>) => void;
   onUpdateSalesBoy: (boy: SalesBoy) => void;
@@ -34,6 +32,7 @@ interface AdminSettingsViewProps {
   onResetAllData: () => void;
   allProductsCount: number;
   allOrdersCount: number;
+  adminPin: string;
   onSyncWithSupabase?: () => Promise<void>;
 }
 
@@ -47,11 +46,12 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   onResetAllData,
   allProductsCount,
   allOrdersCount,
+  adminPin: verifiedAdminPin,
   onSyncWithSupabase,
 }) => {
   const [companyName, setCompanyName] = useState(settings.companyName);
   const [whatsappNumber, setWhatsappNumber] = useState(settings.whatsappNumber);
-  const [adminPin, setAdminPin] = useState(settings.adminPin);
+  const [newAdminPin, setNewAdminPin] = useState('');
   const [currency, setCurrency] = useState(settings.currency || '₹');
   const [savedNotice, setSavedNotice] = useState(false);
 
@@ -79,7 +79,6 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   const [boyPin, setBoyPin] = useState('');
   const [boyActive, setBoyActive] = useState(true);
 
-  // Automatically test Supabase on view mount
   useEffect(() => {
     testSupabaseConnection();
   }, []);
@@ -117,25 +116,30 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   const handleSeedSupabase = async () => {
     setSeedLoading(true);
     setSeedNotice(null);
-    const res = await SupabaseService.seedInitialData();
+    const res = await SupabaseService.seedInitialData(verifiedAdminPin);
     setSeedLoading(false);
     if (res.success) {
       setSeedNotice(`Successfully synced ${res.count} products to Supabase!`);
       if (onSyncWithSupabase) await onSyncWithSupabase();
     } else {
-      setSeedNotice('Tables not found yet. Please run the SQL schema in Supabase first.');
+      setSeedNotice(res.error || 'Tables not found yet. Please run the SQL schema in Supabase first.');
     }
     setTimeout(() => setSeedNotice(null), 4000);
   };
 
-  const handleSaveCompanySettings = (e: React.FormEvent) => {
+  const handleSaveCompanySettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    onSaveSettings({
-      companyName: companyName.trim(),
-      whatsappNumber: whatsappNumber.trim(),
-      adminPin: adminPin.trim() || '9999',
-      currency: currency.trim() || '₹',
-    });
+    const cleanNewPin = newAdminPin.trim();
+    await onSaveSettings(
+      {
+        companyName: companyName.trim(),
+        whatsappNumber: whatsappNumber.trim(),
+        adminPin: cleanNewPin.length >= 4 ? cleanNewPin : settings.adminPin,
+        currency: currency.trim() || '₹',
+      },
+      cleanNewPin.length >= 4 ? cleanNewPin : undefined
+    );
+    setNewAdminPin('');
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 2500);
   };
@@ -153,7 +157,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
     setEditingBoy(boy);
     setBoyName(boy.name);
     setBoyMobile(boy.mobile);
-    setBoyPin(boy.pin);
+    setBoyPin(''); // Never display or pre-fill hashed/existing PIN
     setBoyActive(boy.active);
     setIsBoyModalOpen(true);
   };
@@ -162,19 +166,20 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
     e.preventDefault();
     if (!boyName.trim() || !boyMobile.trim()) return;
 
+    const trimmedPin = boyPin.trim();
     if (editingBoy) {
       onUpdateSalesBoy({
         ...editingBoy,
         name: boyName.trim(),
         mobile: boyMobile.trim(),
-        pin: boyPin.trim() || '1234',
+        ...(trimmedPin ? { pin: trimmedPin } : {}),
         active: boyActive,
       });
     } else {
       onAddSalesBoy({
         name: boyName.trim(),
         mobile: boyMobile.trim(),
-        pin: boyPin.trim() || '1234',
+        pin: trimmedPin || '1234',
         active: boyActive,
       });
     }
@@ -193,7 +198,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
             <div>
               <h3 className="font-bold text-sm leading-tight">Supabase Cloud Database</h3>
               <p className="text-[11px] text-emerald-300 font-mono">
-                Project: {sbConfig.projectId || 'tzrsuftxpynkbjzkzplk'}
+                Project: {sbConfig.projectId || 'Local / Offline Mode'}
               </p>
             </div>
           </div>
@@ -243,7 +248,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-emerald-100 flex items-center space-x-1">
               <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Step 1: Run Safe SQL Migration & Atomic Order RPC</span>
+              <span>Step 1: Run Security Hardening & Atomic Order SQL</span>
             </span>
             <button
               type="button"
@@ -266,14 +271,14 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
           <p className="text-[11px] text-emerald-200 leading-relaxed">
             Go to your{' '}
             <a
-              href={`https://supabase.com/dashboard/project/${sbConfig.projectId}/sql/new`}
+              href={sbConfig.projectId ? `https://supabase.com/dashboard/project/${sbConfig.projectId}/sql/new` : 'https://supabase.com/dashboard'}
               target="_blank"
               rel="noopener noreferrer"
               className="text-white underline font-bold inline-flex items-center"
             >
               Supabase SQL Editor <ExternalLink className="w-3 h-3 ml-0.5 inline" />
             </a>
-            , paste the query and click <b>Run</b>. It adds atomic order transactions (<code className="font-mono text-[10px] bg-black/30 px-1 py-0.5 rounded">submit_sales_order</code>), central multi-device collision protection, idempotency duplicate prevention, and secure RLS policies without deleting any existing business data.
+            , paste the query and click <b>Run</b>. It hashes PINs with pgcrypto, enables brute-force rate limiting, enforces strict RLS, and creates atomic RPCs.
           </p>
         </div>
 
@@ -367,7 +372,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
               required
               value={companyName}
               onChange={(e) => setCompanyName(e.target.value)}
-              placeholder="e.g. Shree Ganesh Wholesale Distributors"
+              placeholder="e.g. A.R SELLS"
               className="w-full px-3 py-2 text-sm border border-gray-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-emerald-400 font-semibold"
             />
           </div>
@@ -395,16 +400,16 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-bold text-gray-700 uppercase tracking-wide mb-1">
-                Admin Master PIN
+                New Admin PIN (optional)
               </label>
               <div className="relative">
                 <Lock className="w-4 h-4 absolute left-3 top-3 text-gray-400" />
                 <input
                   type="password"
                   maxLength={6}
-                  value={adminPin}
-                  onChange={(e) => setAdminPin(e.target.value)}
-                  placeholder="9999"
+                  value={newAdminPin}
+                  onChange={(e) => setNewAdminPin(e.target.value.replace(/\D/g, ''))}
+                  placeholder="Leave blank to keep"
                   className="w-full pl-9 pr-3 py-2 text-sm font-mono border border-gray-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-emerald-400"
                 />
               </div>
@@ -472,7 +477,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                   </span>
                 </div>
                 <div className="text-xs text-gray-500 mt-0.5">
-                  📱 {boy.mobile} • PIN: <span className="font-mono">{boy.pin}</span>
+                  📱 {boy.mobile} • PIN: <span className="font-mono text-emerald-700">Protected</span>
                 </div>
               </div>
 
@@ -573,15 +578,15 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
 
               <div>
                 <label className="block text-xs font-bold text-gray-700 mb-1">
-                  Login PIN *
+                  {editingBoy ? 'New Login PIN (leave blank to keep current)' : 'Login PIN *'}
                 </label>
                 <input
                   type="password"
                   maxLength={6}
-                  required
+                  required={!editingBoy}
                   value={boyPin}
-                  onChange={(e) => setBoyPin(e.target.value)}
-                  placeholder="1234"
+                  onChange={(e) => setBoyPin(e.target.value.replace(/\D/g, ''))}
+                  placeholder={editingBoy ? 'Leave blank to keep existing PIN' : '1234'}
                   className="w-full px-3 py-2 text-xs border border-gray-300 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-emerald-500 font-mono"
                 />
               </div>

@@ -156,15 +156,21 @@ export const StorageService = {
       safeSet(STORAGE_KEYS.CURRENT_USER, null);
       return null;
     }
+    if (boy && 'pin' in boy) {
+      const { pin: _pin, ...safeBoy } = boy;
+      safeSet(STORAGE_KEYS.CURRENT_USER, safeBoy);
+      return safeBoy;
+    }
     return boy;
   },
 
   setCurrentSalesBoy(salesBoy: SalesBoy | null): void {
-    if (salesBoy && !salesBoy.active) {
+    if (!salesBoy || !salesBoy.active) {
       safeSet(STORAGE_KEYS.CURRENT_USER, null);
       return;
     }
-    safeSet(STORAGE_KEYS.CURRENT_USER, salesBoy);
+    const { pin: _pin, ...safeBoy } = salesBoy;
+    safeSet(STORAGE_KEYS.CURRENT_USER, safeBoy);
   },
 
   getOrders(): Order[] {

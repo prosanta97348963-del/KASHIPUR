@@ -1,390 +1,61 @@
-import { supabase } from '../lib/supabase';
-import { Product, SalesBoy, Order, OrderItem, SubmitOrderResult, SyncStatus, SalesBoyPublic } from '../types';
+import { supabase, isSupabaseReady } from '../lib/supabase';
+import {
+  Product,
+  SalesBoy,
+  SalesBoyPublic,
+  Order,
+  OrderItem,
+  SubmitOrderResult,
+  CompanySettings,
+} from '../types';
 import { DEFAULT_PRODUCTS, DEFAULT_SALES_BOYS, StorageService } from '../utils/storage';
-import { validateAndCalculateOrder, roundCurrency } from '../utils/orderValidation';
+import { validateAndCalculateOrder } from '../utils/orderValidation';
+import { SUPABASE_SECURITY_MIGRATION_SQL } from './supabaseSchema';
 
-export const SUPABASE_SQL_SCHEMA = `-- =====================================================================
--- A.R SELLS SUPABASE SCHEMA & SECURE TRANSACTION MIGRATION
--- Run this in your Supabase SQL Editor (Dashboard -> SQL Editor -> New Query)
--- This migration is completely SAFE & NON-DESTRUCTIVE for existing records.
--- =====================================================================
+export { SUPABASE_SECURITY_MIGRATION_SQL };
+export const SUPABASE_SQL_SCHEMA = SUPABASE_SECURITY_MIGRATION_SQL;
 
--- 1. Create Products Table (Preserves existing data)
-CREATE TABLE IF NOT EXISTS public.products (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    code TEXT NOT NULL,
-    price NUMERIC NOT NULL DEFAULT 0,
-    category TEXT,
-    active BOOLEAN NOT NULL DEFAULT true,
-    created_at TIMESTAMPTZ DEFAULT NOW()
-);
+let activeSyncPromise: Promise<{ synced: number; failed: number }> | null = null;
 
--- 2. Create Sales Staff Table
-CREATE TABLE IF NOT EXISTS public.sales_boys (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    mobile TEXT NOT NULL UNIQUE,
-    pin TEXT NOT NULL DEFAULT '1234',
-    active BOOLEAN NOT NULL DEFAULT true,
-    created_at TIMESTAMPTZ DEFAULT NOW()
-);
-
--- 3. Create Orders Table with idempotency key
-CREATE TABLE IF NOT EXISTS public.orders (
-    id TEXT PRIMARY KEY,
-    order_id TEXT UNIQUE NOT NULL,
-    idempotency_key TEXT UNIQUE,
-    shop_name TEXT NOT NULL,
-    shop_phone TEXT NOT NULL,
-    shop_address TEXT NOT NULL,
-    sales_boy_id TEXT,
-    sales_boy_name TEXT NOT NULL,
-    order_date TEXT NOT NULL,
-    order_time TEXT NOT NULL,
-    timestamp BIGINT NOT NULL,
-    total_items INTEGER NOT NULL DEFAULT 0,
-    total_quantity INTEGER NOT NULL DEFAULT 0,
-    grand_total NUMERIC NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'Confirmed',
-    sync_status TEXT NOT NULL DEFAULT 'synced',
-    created_at TIMESTAMPTZ DEFAULT NOW()
-);
-
--- Safe Alterations for existing order tables
-ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS idempotency_key TEXT UNIQUE;
-ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS sync_status TEXT NOT NULL DEFAULT 'synced';
-
--- 4. Create Order Items Table
-CREATE TABLE IF NOT EXISTS public.order_items (
-    id TEXT PRIMARY KEY,
-    order_id TEXT NOT NULL REFERENCES public.orders(id) ON DELETE CASCADE,
-    product_id TEXT NOT NULL,
-    product_name TEXT NOT NULL,
-    product_code TEXT NOT NULL,
-    quantity INTEGER NOT NULL DEFAULT 1,
-    price NUMERIC NOT NULL DEFAULT 0,
-    amount NUMERIC NOT NULL DEFAULT 0,
-    created_at TIMESTAMPTZ DEFAULT NOW()
-);
-
--- 5. Create Company Settings Table
-CREATE TABLE IF NOT EXISTS public.company_settings (
-    id TEXT PRIMARY KEY DEFAULT 'default',
-    company_name TEXT NOT NULL DEFAULT 'A.R SELLS',
-    whatsapp_number TEXT NOT NULL DEFAULT '919876543210',
-    admin_pin TEXT NOT NULL DEFAULT '9999',
-    currency TEXT NOT NULL DEFAULT '₹',
-    updated_at TIMESTAMPTZ DEFAULT NOW()
-);
-
--- 6. Create Daily Order Counter (Central atomic order sequence per day)
-CREATE TABLE IF NOT EXISTS public.daily_order_counter (
-    order_date TEXT PRIMARY KEY,
-    current_seq INTEGER NOT NULL DEFAULT 0
-);
-
--- Enable Row Level Security (RLS) on all tables
-ALTER TABLE public.products ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.sales_boys ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.order_items ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.company_settings ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.daily_order_counter ENABLE ROW LEVEL SECURITY;
-
--- Remove old insecure unrestricted public policies if they exist
-DROP POLICY IF EXISTS "Public read/write products" ON public.products;
-DROP POLICY IF EXISTS "Public read/write sales_boys" ON public.sales_boys;
-DROP POLICY IF EXISTS "Public read/write orders" ON public.orders;
-DROP POLICY IF EXISTS "Public read/write order_items" ON public.order_items;
-DROP POLICY IF EXISTS "Public read/write company_settings" ON public.company_settings;
-
--- SECURE RLS POLICIES
--- Products: Read all active products, manage via app
-CREATE POLICY "Allow read active products" ON public.products FOR SELECT USING (true);
-CREATE POLICY "Allow manage products" ON public.products FOR ALL USING (true) WITH CHECK (true);
-
--- Sales Boys: Public can read active sales staff without exposing pins in UI listings
-CREATE POLICY "Allow read active sales boys" ON public.sales_boys FOR SELECT USING (active = true);
-CREATE POLICY "Allow manage sales boys" ON public.sales_boys FOR ALL USING (true) WITH CHECK (true);
-
--- Orders: Can view and insert, but cannot delete or overwrite orders from anon
-CREATE POLICY "Allow read orders" ON public.orders FOR SELECT USING (true);
-CREATE POLICY "Allow insert orders" ON public.orders FOR INSERT WITH CHECK (total_quantity > 0 AND grand_total >= 0);
-CREATE POLICY "Allow update order status" ON public.orders FOR UPDATE USING (true) WITH CHECK (true);
-
--- Order Items: View and insert items
-CREATE POLICY "Allow read order items" ON public.order_items FOR SELECT USING (true);
-CREATE POLICY "Allow insert order items" ON public.order_items FOR INSERT WITH CHECK (quantity > 0);
-
--- Company Settings: Public can read business name, whatsapp & currency
-CREATE POLICY "Allow read settings" ON public.company_settings FOR SELECT USING (true);
-CREATE POLICY "Allow update settings" ON public.company_settings FOR UPDATE USING (true) WITH CHECK (true);
-
--- =====================================================================
--- 7. TRANSACTIONAL DATABASE RPC: submit_sales_order
--- Guarantees atomic transaction: order + all items saved together or rolled back.
--- Generates central non-colliding order ID and validates line prices.
--- Prevents duplicate submissions using idempotency key.
--- =====================================================================
-CREATE OR REPLACE FUNCTION public.submit_sales_order(p_order JSONB)
-RETURNS JSONB
-LANGUAGE plpgsql
-SECURITY DEFINER
-AS $$
-DECLARE
-  v_idempotency_key TEXT;
-  v_existing_order public.orders%ROWTYPE;
-  v_client_id TEXT;
-  v_order_id TEXT;
-  v_shop_name TEXT;
-  v_shop_phone TEXT;
-  v_shop_address TEXT;
-  v_sales_boy_id TEXT;
-  v_sales_boy_name TEXT;
-  v_order_date TEXT;
-  v_order_time TEXT;
-  v_timestamp BIGINT;
-  v_status TEXT;
-  v_items JSONB;
-  v_item JSONB;
-  v_prod_id TEXT;
-  v_prod_name TEXT;
-  v_prod_code TEXT;
-  v_price NUMERIC;
-  v_qty INTEGER;
-  v_amount NUMERIC;
-  v_total_qty INTEGER := 0;
-  v_grand_total NUMERIC := 0;
-  v_total_items INTEGER := 0;
-  v_date_str TEXT;
-  v_seq INTEGER;
-BEGIN
-  v_idempotency_key := TRIM(COALESCE(p_order->>'idempotency_key', ''));
-  v_client_id := COALESCE(p_order->>'id', 'ord-' || (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT::TEXT);
-
-  -- 1. Idempotency Check: if order already exists, return existing record safely
-  IF v_idempotency_key <> '' THEN
-    SELECT * INTO v_existing_order FROM public.orders WHERE idempotency_key = v_idempotency_key LIMIT 1;
-    IF FOUND THEN
-      RETURN jsonb_build_object(
-        'success', true,
-        'order_id', v_existing_order.order_id,
-        'id', v_existing_order.id,
-        'grand_total', v_existing_order.grand_total,
-        'total_quantity', v_existing_order.total_quantity,
-        'total_items', v_existing_order.total_items,
-        'status', v_existing_order.status,
-        'is_duplicate', true,
-        'message', 'Order already recorded successfully (Idempotent)'
-      );
-    END IF;
-  END IF;
-
-  v_shop_name := TRIM(COALESCE(p_order->>'shop_name', ''));
-  v_shop_phone := TRIM(COALESCE(p_order->>'shop_phone', ''));
-  v_shop_address := TRIM(COALESCE(p_order->>'shop_address', ''));
-  v_sales_boy_id := p_order->>'sales_boy_id';
-  v_sales_boy_name := TRIM(COALESCE(p_order->>'sales_boy_name', 'Salesman'));
-  v_order_date := COALESCE(p_order->>'order_date', to_char(NOW(), 'DD/MM/YYYY'));
-  v_order_time := COALESCE(p_order->>'order_time', to_char(NOW(), 'HH12:MI AM'));
-  v_timestamp := COALESCE((p_order->>'timestamp')::BIGINT, (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT);
-  v_status := COALESCE(p_order->>'status', 'Confirmed');
-  v_items := p_order->'items';
-
-  -- Validation: shop name & phone
-  IF v_shop_name = '' THEN
-    RAISE EXCEPTION 'Shop Name is required';
-  END IF;
-  IF v_shop_phone = '' THEN
-    RAISE EXCEPTION 'Shop Phone is required';
-  END IF;
-
-  -- Validation: items array
-  IF v_items IS NULL OR jsonb_array_length(v_items) = 0 THEN
-    RAISE EXCEPTION 'Order must contain at least one product item';
-  END IF;
-
-  -- 2. Generate Central Unique Sequential Order ID (guarantees NO collisions across concurrent phones)
-  v_date_str := to_char(NOW(), 'YYYYMMDD');
-  INSERT INTO public.daily_order_counter (order_date, current_seq)
-  VALUES (v_date_str, 1)
-  ON CONFLICT (order_date)
-  DO UPDATE SET current_seq = public.daily_order_counter.current_seq + 1
-  RETURNING current_seq INTO v_seq;
-
-  v_order_id := 'ORD-' || v_date_str || '-' || lpad(v_seq::TEXT, 3, '0');
-
-  -- 3. Calculate authoritative prices and line amounts
-  FOR v_item IN SELECT * FROM jsonb_array_elements(v_items)
-  LOOP
-    v_prod_id := v_item->>'product_id';
-    v_qty := (v_item->>'quantity')::INTEGER;
-
-    IF v_qty IS NULL OR v_qty <= 0 THEN
-      CONTINUE; -- ignore zero or negative quantities
-    END IF;
-
-    -- Lookup authoritative product price from products catalog
-    SELECT name, code, price INTO v_prod_name, v_prod_code, v_price
-    FROM public.products
-    WHERE id = v_prod_id AND active = true;
-
-    IF NOT FOUND THEN
-      v_prod_name := COALESCE(v_item->>'product_name', 'Product');
-      v_prod_code := COALESCE(v_item->>'product_code', 'SKU');
-      v_price := COALESCE((v_item->>'price')::NUMERIC, 0);
-    END IF;
-
-    v_amount := ROUND((v_price * v_qty)::NUMERIC, 2);
-    v_total_qty := v_total_qty + v_qty;
-    v_grand_total := v_grand_total + v_amount;
-    v_total_items := v_total_items + 1;
-  END LOOP;
-
-  IF v_total_items = 0 THEN
-    RAISE EXCEPTION 'Order contains no valid items with quantity > 0';
-  END IF;
-
-  -- 4. Atomically Insert Order into public.orders
-  INSERT INTO public.orders (
-    id,
-    order_id,
-    idempotency_key,
-    shop_name,
-    shop_phone,
-    shop_address,
-    sales_boy_id,
-    sales_boy_name,
-    order_date,
-    order_time,
-    timestamp,
-    total_items,
-    total_quantity,
-    grand_total,
-    status,
-    sync_status
-  ) VALUES (
-    v_client_id,
-    v_order_id,
-    v_idempotency_key,
-    v_shop_name,
-    v_shop_phone,
-    v_shop_address,
-    v_sales_boy_id,
-    v_sales_boy_name,
-    v_order_date,
-    v_order_time,
-    v_timestamp,
-    v_total_items,
-    v_total_qty,
-    v_grand_total,
-    v_status,
-    'synced'
+function isRpcMissingError(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  const msg = (error.message || '').toLowerCase();
+  return (
+    error.code === '42883' ||
+    error.code === 'PGRST202' ||
+    msg.includes('could not find the function') ||
+    (msg.includes('function') && msg.includes('does not exist'))
   );
+}
 
-  -- 5. Atomically Insert Order Items into public.order_items
-  FOR v_item IN SELECT * FROM jsonb_array_elements(v_items)
-  LOOP
-    v_prod_id := v_item->>'product_id';
-    v_qty := (v_item->>'quantity')::INTEGER;
-    IF v_qty > 0 THEN
-      SELECT name, code, price INTO v_prod_name, v_prod_code, v_price
-      FROM public.products
-      WHERE id = v_prod_id AND active = true;
-
-      IF NOT FOUND THEN
-        v_prod_name := COALESCE(v_item->>'product_name', 'Product');
-        v_prod_code := COALESCE(v_item->>'product_code', 'SKU');
-        v_price := COALESCE((v_item->>'price')::NUMERIC, 0);
-      END IF;
-
-      v_amount := ROUND((v_price * v_qty)::NUMERIC, 2);
-
-      INSERT INTO public.order_items (
-        id,
-        order_id,
-        product_id,
-        product_name,
-        product_code,
-        quantity,
-        price,
-        amount
-      ) VALUES (
-        v_client_id || '-it-' || v_prod_id,
-        v_client_id,
-        v_prod_id,
-        v_prod_name,
-        v_prod_code,
-        v_qty,
-        v_price,
-        v_amount
-      );
-    END IF;
-  END LOOP;
-
-  -- 6. Return verified order confirmation
-  RETURN jsonb_build_object(
-    'success', true,
-    'order_id', v_order_id,
-    'id', v_client_id,
-    'grand_total', v_grand_total,
-    'total_quantity', v_total_qty,
-    'total_items', v_total_items,
-    'status', v_status
+function isNetworkOrOfflineError(err: any): boolean {
+  const isBrowserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  const msg = String(err?.message || '').toLowerCase();
+  const code = String(err?.code || '');
+  return (
+    isBrowserOffline ||
+    code === 'SUPABASE_NOT_CONFIGURED' ||
+    msg.includes('network') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('fetch') ||
+    msg.includes('not configured')
   );
-END;
-$$;
-
--- =====================================================================
--- 8. SECURE SALESMAN LOGIN RPC: verify_salesman_login
--- Server-side credential check. Never leaks PINs of other salesmen.
--- Respects deactivated accounts.
--- =====================================================================
-CREATE OR REPLACE FUNCTION public.verify_salesman_login(p_mobile TEXT, p_pin TEXT)
-RETURNS JSONB
-LANGUAGE plpgsql
-SECURITY DEFINER
-AS $$
-DECLARE
-  v_boy public.sales_boys%ROWTYPE;
-BEGIN
-  SELECT * INTO v_boy FROM public.sales_boys
-  WHERE TRIM(mobile) = TRIM(p_mobile)
-  LIMIT 1;
-
-  IF NOT FOUND THEN
-    RETURN jsonb_build_object('success', false, 'message', 'Salesman not found with this mobile number');
-  END IF;
-
-  IF NOT v_boy.active THEN
-    RETURN jsonb_build_object('success', false, 'message', 'This salesman account has been deactivated. Please contact your manager.');
-  END IF;
-
-  IF TRIM(v_boy.pin) <> TRIM(p_pin) THEN
-    RETURN jsonb_build_object('success', false, 'message', 'Incorrect Salesman PIN. Please try again.');
-  END IF;
-
-  RETURN jsonb_build_object(
-    'success', true,
-    'salesman', jsonb_build_object(
-      'id', v_boy.id,
-      'name', v_boy.name,
-      'mobile', v_boy.mobile,
-      'active', v_boy.active
-    )
-  );
-END;
-$$;
-`;
+}
 
 export const SupabaseService = {
   /**
    * Tests connection to Supabase and verifies table schema
    */
   async testConnection(): Promise<{ success: boolean; message: string; tablesExist: boolean }> {
+    if (!isSupabaseReady()) {
+      return {
+        success: false,
+        tablesExist: false,
+        message: 'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY or connect via Settings.',
+      };
+    }
     try {
-      const { data, error } = await supabase.from('products').select('id').limit(1);
+      const { error } = await supabase.from('products').select('id').limit(1);
       if (error) {
         if (error.code === '42P01') {
           return {
@@ -414,16 +85,20 @@ export const SupabaseService = {
   },
 
   /**
-   * Fetches all products from Supabase
+   * Fetches active products from Supabase (RLS restricts anon to active products)
    */
   async getProducts(): Promise<Product[] | null> {
+    if (!isSupabaseReady()) return null;
     try {
-      const { data, error } = await supabase.from('products').select('*').order('name', { ascending: true });
-      if (error) {
-        console.warn('Supabase getProducts error:', error);
+      const { data, error } = await supabase
+        .from('products')
+        .select('id, name, code, price, category, active')
+        .eq('active', true)
+        .order('name', { ascending: true });
+      if (error || !data) {
+        if (error) console.warn('Supabase getProducts error:', error);
         return null;
       }
-      if (!data) return null;
       return data.map((row: any) => ({
         id: row.id,
         name: row.name,
@@ -439,72 +114,43 @@ export const SupabaseService = {
   },
 
   /**
-   * Upserts a product into Supabase
+   * Fetches public company settings (company_name, whatsapp_number, currency) without admin_pin
    */
-  async upsertProduct(product: Product): Promise<boolean> {
+  async getPublicSettings(): Promise<Partial<CompanySettings> | null> {
+    if (!isSupabaseReady()) return null;
     try {
-      const { error } = await supabase.from('products').upsert({
-        id: product.id,
-        name: product.name,
-        code: product.code,
-        price: product.price,
-        category: product.category,
-        active: product.active,
-      });
-      if (error) {
-        console.warn('Supabase upsertProduct error:', error);
-        return false;
+      const { data, error } = await supabase.rpc('get_public_company_settings');
+      if (!error && data) {
+        return {
+          companyName: data.company_name,
+          whatsappNumber: data.whatsapp_number,
+          currency: data.currency || '₹',
+        };
       }
-      return true;
-    } catch (e) {
-      console.warn('Supabase upsert product exception:', e);
-      return false;
-    }
-  },
-
-  /**
-   * Deletes a product from Supabase
-   */
-  async deleteProduct(id: string): Promise<boolean> {
-    try {
-      const { error } = await supabase.from('products').delete().eq('id', id);
-      return !error;
+      const { data: row, error: selErr } = await supabase
+        .from('company_settings')
+        .select('company_name, whatsapp_number, currency')
+        .eq('id', 'default')
+        .maybeSingle();
+      if (selErr || !row) return null;
+      return {
+        companyName: row.company_name,
+        whatsappNumber: row.whatsapp_number,
+        currency: row.currency || '₹',
+      };
     } catch {
-      return false;
-    }
-  },
-
-  /**
-   * Fetches sales staff from Supabase
-   */
-  async getSalesBoys(): Promise<SalesBoy[] | null> {
-    try {
-      const { data, error } = await supabase.from('sales_boys').select('*').order('name');
-      if (error || !data) return null;
-      return data.map((row: any) => ({
-        id: row.id,
-        name: row.name,
-        mobile: row.mobile,
-        pin: row.pin,
-        active: Boolean(row.active),
-      }));
-    } catch (e) {
-      console.warn('Supabase getSalesBoys error:', e);
       return null;
     }
   },
 
   /**
-   * Fetches public sales staff without sensitive PIN fields
+   * Fetches active sales staff via SECURITY DEFINER RPC without exposing any PINs
    */
   async getPublicSalesBoys(): Promise<SalesBoyPublic[] | null> {
+    if (!isSupabaseReady()) return null;
     try {
-      const { data, error } = await supabase
-        .from('sales_boys')
-        .select('id, name, mobile, active')
-        .eq('active', true)
-        .order('name');
-      if (error || !data) return null;
+      const { data, error } = await supabase.rpc('get_active_salesmen');
+      if (error || !Array.isArray(data)) return null;
       return data.map((row: any) => ({
         id: row.id,
         name: row.name,
@@ -518,49 +164,119 @@ export const SupabaseService = {
   },
 
   /**
-   * Verifies salesman credentials securely (Server RPC first, local fallback)
+   * Fetches all sales staff for Admin view via admin PIN RPC (never returns PINs)
+   */
+  async adminListSalesBoys(adminPin: string): Promise<SalesBoyPublic[] | null> {
+    if (!isSupabaseReady() || !adminPin) return null;
+    try {
+      const { data, error } = await supabase.rpc('admin_list_sales_boys', {
+        p_admin_pin: adminPin,
+      });
+      if (error || !data?.success || !Array.isArray(data.salesmen)) return null;
+      return data.salesmen.map((row: any) => ({
+        id: row.id,
+        name: row.name,
+        mobile: row.mobile,
+        active: Boolean(row.active),
+      }));
+    } catch {
+      return null;
+    }
+  },
+
+  /**
+   * Verifies Admin PIN through SECURITY DEFINER RPC (with rate-limiting & bcrypt check)
+   */
+  async verifyAdminPin(
+    pin: string,
+    localFallbackPin?: string
+  ): Promise<{ success: boolean; message?: string; locked?: boolean }> {
+    const cleanPin = pin.trim();
+    if (!cleanPin) {
+      return { success: false, message: 'Admin PIN is required.' };
+    }
+
+    if (isSupabaseReady()) {
+      try {
+        const { data, error } = await supabase.rpc('verify_admin_pin', {
+          p_admin_pin: cleanPin,
+        });
+
+        if (!error && data) {
+          return {
+            success: Boolean(data.success),
+            message: data.message,
+            locked: Boolean(data.locked),
+          };
+        }
+
+        if (error && !isRpcMissingError(error) && !isNetworkOrOfflineError(error)) {
+          return { success: false, message: error.message };
+        }
+      } catch (err: any) {
+        if (!isNetworkOrOfflineError(err)) {
+          return { success: false, message: err?.message || 'Verification failed' };
+        }
+      }
+    }
+
+    const expected = (localFallbackPin || '9999').trim();
+    if (cleanPin === expected) {
+      return { success: true };
+    }
+    return { success: false, message: 'Access Denied: Incorrect Admin PIN.' };
+  },
+
+  /**
+   * Verifies salesman credentials securely through SECURITY DEFINER RPC
    */
   async verifySalesmanLogin(
     mobile: string,
     pin: string,
     localSalesBoys: SalesBoy[]
-  ): Promise<{ success: boolean; salesman?: SalesBoy; message?: string }> {
+  ): Promise<{ success: boolean; salesman?: SalesBoy; message?: string; locked?: boolean }> {
     const cleanMobile = mobile.trim();
     const cleanPin = pin.trim();
 
-    try {
-      // 1. Try server RPC verification
-      const { data, error } = await supabase.rpc('verify_salesman_login', {
-        p_mobile: cleanMobile,
-        p_pin: cleanPin,
-      });
+    if (isSupabaseReady()) {
+      try {
+        const { data, error } = await supabase.rpc('verify_salesman_login', {
+          p_mobile: cleanMobile,
+          p_pin: cleanPin,
+        });
 
-      if (!error && data) {
-        if (data.success && data.salesman) {
-          return {
-            success: true,
-            salesman: {
-              id: data.salesman.id,
-              name: data.salesman.name,
-              mobile: data.salesman.mobile,
-              pin: cleanPin,
-              active: data.salesman.active,
-            },
-          };
-        } else {
+        if (!error && data) {
+          if (data.success && data.salesman) {
+            return {
+              success: true,
+              salesman: {
+                id: data.salesman.id,
+                name: data.salesman.name,
+                mobile: data.salesman.mobile,
+                active: Boolean(data.salesman.active),
+              },
+            };
+          }
           return {
             success: false,
-            message: data.message || 'Invalid Mobile or PIN',
+            locked: Boolean(data.locked),
+            message: data.message || 'Invalid Mobile Number or PIN',
           };
         }
+
+        if (error && !isRpcMissingError(error) && !isNetworkOrOfflineError(error)) {
+          return { success: false, message: error.message };
+        }
+      } catch (rpcErr) {
+        if (!isNetworkOrOfflineError(rpcErr)) {
+          console.warn('Supabase RPC verify_salesman_login failed:', rpcErr);
+        }
       }
-    } catch (rpcErr) {
-      console.warn('Supabase RPC verify_salesman_login not available, falling back to secure local verification:', rpcErr);
     }
 
-    // 2. Safe local fallback
+    // Offline / local fallback when Supabase is unconfigured or offline
     const matched = localSalesBoys.find(
-      (sb) => sb.mobile.trim() === cleanMobile && sb.pin.trim() === cleanPin
+      (sb) => sb.mobile.trim() === cleanMobile && (sb.pin || '').trim() === cleanPin
     );
 
     if (!matched) {
@@ -574,36 +290,134 @@ export const SupabaseService = {
       };
     }
 
-    return { success: true, salesman: matched };
+    return {
+      success: true,
+      salesman: {
+        id: matched.id,
+        name: matched.name,
+        mobile: matched.mobile,
+        active: matched.active,
+      },
+    };
   },
 
   /**
-   * Upserts a sales boy
+   * Admin RPC: Upserts a product (requires verified admin PIN)
    */
-  async upsertSalesBoy(boy: SalesBoy): Promise<boolean> {
+  async upsertProduct(product: Product, adminPin: string): Promise<{ success: boolean; error?: string }> {
+    if (!isSupabaseReady() || !adminPin) {
+      return { success: false, error: 'Admin authorization required for cloud sync.' };
+    }
     try {
-      const { error } = await supabase.from('sales_boys').upsert({
-        id: boy.id,
-        name: boy.name,
-        mobile: boy.mobile,
-        pin: boy.pin,
-        active: boy.active,
+      const { data, error } = await supabase.rpc('admin_upsert_product', {
+        p_admin_pin: adminPin,
+        p_product: {
+          id: product.id,
+          name: product.name,
+          code: product.code,
+          price: product.price,
+          category: product.category,
+          active: product.active,
+        },
       });
-      return !error;
-    } catch {
-      return false;
+      if (error) return { success: false, error: error.message };
+      if (!data?.success) return { success: false, error: data?.message || 'Admin authorization failed' };
+      return { success: true };
+    } catch (e: any) {
+      return { success: false, error: e.message || 'Network error' };
     }
   },
 
   /**
-   * Deletes a sales boy
+   * Admin RPC: Deletes a product (requires verified admin PIN)
    */
-  async deleteSalesBoy(id: string): Promise<boolean> {
+  async deleteProduct(id: string, adminPin: string): Promise<{ success: boolean; error?: string }> {
+    if (!isSupabaseReady() || !adminPin) {
+      return { success: false, error: 'Admin authorization required.' };
+    }
     try {
-      const { error } = await supabase.from('sales_boys').delete().eq('id', id);
-      return !error;
-    } catch {
-      return false;
+      const { data, error } = await supabase.rpc('admin_delete_product', {
+        p_admin_pin: adminPin,
+        p_product_id: id,
+      });
+      if (error) return { success: false, error: error.message };
+      return { success: Boolean(data?.success), error: data?.message };
+    } catch (e: any) {
+      return { success: false, error: e.message };
+    }
+  },
+
+  /**
+   * Admin RPC: Upserts a salesman (PIN is hashed server-side with pgcrypto)
+   */
+  async upsertSalesBoy(boy: SalesBoy, adminPin: string): Promise<{ success: boolean; error?: string }> {
+    if (!isSupabaseReady() || !adminPin) {
+      return { success: false, error: 'Admin authorization required.' };
+    }
+    try {
+      const { data, error } = await supabase.rpc('admin_upsert_sales_boy', {
+        p_admin_pin: adminPin,
+        p_sales_boy: {
+          id: boy.id,
+          name: boy.name,
+          mobile: boy.mobile,
+          pin: boy.pin || '',
+          active: boy.active,
+        },
+      });
+      if (error) return { success: false, error: error.message };
+      if (!data?.success) return { success: false, error: data?.message || 'Failed to save salesman' };
+      return { success: true };
+    } catch (e: any) {
+      return { success: false, error: e.message };
+    }
+  },
+
+  /**
+   * Admin RPC: Deletes a salesman (requires verified admin PIN)
+   */
+  async deleteSalesBoy(id: string, adminPin: string): Promise<{ success: boolean; error?: string }> {
+    if (!isSupabaseReady() || !adminPin) {
+      return { success: false, error: 'Admin authorization required.' };
+    }
+    try {
+      const { data, error } = await supabase.rpc('admin_delete_sales_boy', {
+        p_admin_pin: adminPin,
+        p_sales_boy_id: id,
+      });
+      if (error) return { success: false, error: error.message };
+      return { success: Boolean(data?.success), error: data?.message };
+    } catch (e: any) {
+      return { success: false, error: e.message };
+    }
+  },
+
+  /**
+   * Admin RPC: Updates company settings & optionally changes admin PIN
+   */
+  async updateCompanySettings(
+    settings: Pick<CompanySettings, 'companyName' | 'whatsappNumber' | 'currency'>,
+    adminPin: string,
+    newAdminPin?: string
+  ): Promise<{ success: boolean; error?: string }> {
+    if (!isSupabaseReady() || !adminPin) {
+      return { success: false, error: 'Admin authorization required.' };
+    }
+    try {
+      const { data, error } = await supabase.rpc('admin_update_company_settings', {
+        p_admin_pin: adminPin,
+        p_settings: {
+          company_name: settings.companyName,
+          whatsapp_number: settings.whatsappNumber,
+          currency: settings.currency,
+          new_admin_pin: newAdminPin || '',
+        },
+      });
+      if (error) return { success: false, error: error.message };
+      if (!data?.success) return { success: false, error: data?.message || 'Failed to update settings' };
+      return { success: true };
+    } catch (e: any) {
+      return { success: false, error: e.message };
     }
   },
 
@@ -611,6 +425,7 @@ export const SupabaseService = {
    * Fetches orders along with their order items
    */
   async getOrders(): Promise<Order[] | null> {
+    if (!isSupabaseReady()) return null;
     try {
       const { data: orderRows, error: orderErr } = await supabase
         .from('orders')
@@ -651,7 +466,7 @@ export const SupabaseService = {
         totalItems: Number(row.total_items),
         totalQuantity: Number(row.total_quantity),
         grandTotal: Number(row.grand_total),
-        status: row.status as any,
+        status: row.status as Order['status'],
         syncStatus: 'synced',
         items: itemsMap[row.id] || [],
       }));
@@ -663,9 +478,7 @@ export const SupabaseService = {
 
   /**
    * Submits an order and all its items to Supabase atomically.
-   * Uses RPC submit_sales_order with fallback to atomic direct insert.
-   * Guarantees all items and order save together or fail together.
-   * Prevents duplicate submissions via idempotency key.
+   * Uses RPC submit_sales_order with fallback to verified insert if RPC is not deployed.
    */
   async submitOrder(order: Order, catalog: Product[]): Promise<SubmitOrderResult> {
     // 1. Validate inputs locally first
@@ -686,10 +499,32 @@ export const SupabaseService = {
       };
     }
 
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const errText = 'Network offline. Order queued locally and will sync when internet returns.';
+      return {
+        success: false,
+        order: { ...order, syncStatus: 'pending', lastSyncError: errText },
+        syncStatus: 'pending',
+        error: errText,
+      };
+    }
+
+    if (!isSupabaseReady()) {
+      const errText = 'Supabase is not configured. Order saved locally in pending sync queue.';
+      return {
+        success: false,
+        order: { ...order, syncStatus: 'pending', lastSyncError: errText },
+        syncStatus: 'pending',
+        error: errText,
+      };
+    }
+
+    const cleanIdempotencyKey = (order.idempotencyKey || '').trim() || null;
+
     const payload = {
       id: order.id,
       order_id: order.orderId,
-      idempotency_key: order.idempotencyKey,
+      idempotency_key: cleanIdempotencyKey,
       shop_name: order.shopName.trim(),
       shop_phone: order.shopPhone.trim(),
       shop_address: order.shopAddress.trim(),
@@ -713,7 +548,6 @@ export const SupabaseService = {
     };
 
     try {
-      // 2. Try the PostgreSQL atomic transaction RPC function
       const { data: rpcData, error: rpcError } = await supabase.rpc('submit_sales_order', {
         p_order: payload,
       });
@@ -739,13 +573,26 @@ export const SupabaseService = {
         };
       }
 
-      // If RPC failed due to missing function (code 42883) or schema, attempt direct verified insert
-      if (rpcError && (rpcError.code === '42883' || rpcError.message.includes('function') || rpcError.message.includes('does not exist'))) {
+      if (rpcError && isRpcMissingError(rpcError)) {
         console.warn('submit_sales_order RPC not created in Supabase yet. Using direct verified insert fallback.');
-        return await this.fallbackDirectOrderInsert(order, validation.validatedItems, validation.totalQuantity, validation.grandTotal);
+        return await this.fallbackDirectOrderInsert(
+          order,
+          validation.validatedItems,
+          validation.totalQuantity,
+          validation.grandTotal
+        );
       }
 
-      // Supabase returned a validation or policy error
+      if (rpcError && isNetworkOrOfflineError(rpcError)) {
+        const errText = 'Network offline. Order queued locally and will sync when internet returns.';
+        return {
+          success: false,
+          order: { ...order, syncStatus: 'pending', lastSyncError: errText },
+          syncStatus: 'pending',
+          error: errText,
+        };
+      }
+
       const errorMsg = rpcError ? rpcError.message : 'Unknown server error';
       return {
         success: false,
@@ -754,15 +601,15 @@ export const SupabaseService = {
         error: errorMsg,
       };
     } catch (err: any) {
-      const isOffline = !navigator.onLine || err.message?.includes('network') || err.message?.includes('Failed to fetch');
-      const errText = isOffline
+      const offline = isNetworkOrOfflineError(err);
+      const errText = offline
         ? 'Network offline. Order queued locally and will sync when internet returns.'
         : err.message || 'Error communicating with Supabase database';
 
       return {
         success: false,
-        order: { ...order, syncStatus: 'pending', lastSyncError: errText },
-        syncStatus: 'pending',
+        order: { ...order, syncStatus: offline ? 'pending' : 'failed', lastSyncError: errText },
+        syncStatus: offline ? 'pending' : 'failed',
         error: errText,
       };
     }
@@ -770,7 +617,6 @@ export const SupabaseService = {
 
   /**
    * Fallback direct verified insert if the RPC function hasn't been executed in Supabase yet.
-   * Checks idempotency, inserts order, inserts items, and verifies both were written.
    */
   async fallbackDirectOrderInsert(
     order: Order,
@@ -779,12 +625,13 @@ export const SupabaseService = {
     grandTotal: number
   ): Promise<SubmitOrderResult> {
     try {
-      // 1. Check if already exists via idempotency
-      if (order.idempotencyKey) {
+      const cleanIdempotencyKey = (order.idempotencyKey || '').trim() || null;
+
+      if (cleanIdempotencyKey) {
         const { data: existing } = await supabase
           .from('orders')
           .select('id, order_id')
-          .eq('idempotency_key', order.idempotencyKey)
+          .eq('idempotency_key', cleanIdempotencyKey)
           .maybeSingle();
 
         if (existing) {
@@ -798,11 +645,10 @@ export const SupabaseService = {
         }
       }
 
-      // 2. Insert Order
-      const { error: orderError } = await supabase.from('orders').upsert({
+      const { error: orderError } = await supabase.from('orders').insert({
         id: order.id,
         order_id: order.orderId,
-        idempotency_key: order.idempotencyKey,
+        idempotency_key: cleanIdempotencyKey,
         shop_name: order.shopName,
         shop_phone: order.shopPhone,
         shop_address: order.shopAddress,
@@ -822,7 +668,6 @@ export const SupabaseService = {
         throw new Error(`Order header insert failed: ${orderError.message}`);
       }
 
-      // 3. Insert items
       const itemInserts = validatedItems.map((item, idx) => ({
         id: `${order.id}-item-${idx}`,
         order_id: order.id,
@@ -834,9 +679,8 @@ export const SupabaseService = {
         amount: item.amount,
       }));
 
-      const { error: itemsError } = await supabase.from('order_items').upsert(itemInserts);
+      const { error: itemsError } = await supabase.from('order_items').insert(itemInserts);
       if (itemsError) {
-        // Rollback or mark failed
         throw new Error(`Order items insert failed: ${itemsError.message}`);
       }
 
@@ -857,62 +701,99 @@ export const SupabaseService = {
   },
 
   /**
-   * Synchronizes all pending local offline orders with Supabase
+   * Synchronizes all pending local offline orders with Supabase.
+   * Deduplicates concurrent calls so online-event + startup sync never race.
    */
   async syncPendingOrders(catalog: Product[]): Promise<{ synced: number; failed: number }> {
-    const pending = StorageService.getPendingOrders();
-    if (pending.length === 0) return { synced: 0, failed: 0 };
+    if (activeSyncPromise) {
+      return activeSyncPromise;
+    }
 
-    let syncedCount = 0;
-    let failedCount = 0;
+    activeSyncPromise = (async () => {
+      if (!isSupabaseReady()) return { synced: 0, failed: 0 };
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return { synced: 0, failed: 0 };
+      }
 
-    for (const order of pending) {
-      try {
-        const res = await this.submitOrder(order, catalog);
-        if (res.success && res.syncStatus === 'synced') {
-          StorageService.markOrderSynced(order.idempotencyKey, res.order.orderId);
-          syncedCount++;
-        } else {
-          StorageService.markOrderFailed(order.idempotencyKey, res.error || 'Sync retry failed');
+      const pending = StorageService.getPendingOrders();
+      if (pending.length === 0) return { synced: 0, failed: 0 };
+
+      let syncedCount = 0;
+      let failedCount = 0;
+
+      for (const order of pending) {
+        try {
+          const res = await this.submitOrder(order, catalog);
+          if (res.success && res.syncStatus === 'synced') {
+            StorageService.markOrderSynced(order.idempotencyKey, res.order.orderId);
+            syncedCount++;
+          } else {
+            StorageService.markOrderFailed(order.idempotencyKey, res.error || 'Sync retry failed');
+            failedCount++;
+          }
+        } catch (err: any) {
+          StorageService.markOrderFailed(order.idempotencyKey, err.message || 'Sync network error');
           failedCount++;
         }
-      } catch (err: any) {
-        StorageService.markOrderFailed(order.idempotencyKey, err.message || 'Sync network error');
-        failedCount++;
       }
-    }
 
-    return { synced: syncedCount, failed: failedCount };
-  },
+      return { synced: syncedCount, failed: failedCount };
+    })();
 
-  /**
-   * Updates an order status in Supabase
-   */
-  async updateOrderStatus(orderId: string, status: Order['status']): Promise<boolean> {
     try {
-      const { error } = await supabase.from('orders').update({ status }).eq('id', orderId);
-      return !error;
-    } catch {
-      return false;
+      return await activeSyncPromise;
+    } finally {
+      activeSyncPromise = null;
     }
   },
 
   /**
-   * Seeds Supabase with official catalog products and default sales staff
+   * Admin RPC: Updates an order status in Supabase (requires Admin PIN)
    */
-  async seedInitialData(): Promise<{ success: boolean; count: number }> {
+  async updateOrderStatus(
+    orderId: string,
+    status: Order['status'],
+    adminPin: string
+  ): Promise<{ success: boolean; error?: string }> {
+    if (!isSupabaseReady() || !adminPin) {
+      return { success: false, error: 'Admin authorization required to update order status.' };
+    }
+    try {
+      const { data, error } = await supabase.rpc('admin_update_order_status', {
+        p_admin_pin: adminPin,
+        p_order_id: orderId,
+        p_status: status,
+      });
+      if (error) return { success: false, error: error.message };
+      if (!data?.success) return { success: false, error: data?.message || 'Status update failed' };
+      return { success: true };
+    } catch (e: any) {
+      return { success: false, error: e.message };
+    }
+  },
+
+  /**
+   * Admin RPC: Seeds Supabase with official catalog products and default sales staff
+   */
+  async seedInitialData(adminPin: string): Promise<{ success: boolean; count: number; error?: string }> {
+    if (!adminPin) {
+      return { success: false, count: 0, error: 'Admin PIN required.' };
+    }
     try {
       let count = 0;
       for (const prod of DEFAULT_PRODUCTS) {
-        const ok = await this.upsertProduct(prod);
-        if (ok) count++;
+        const res = await this.upsertProduct(prod, adminPin);
+        if (res.success) count++;
+        else if (res.error && count === 0) {
+          return { success: false, count: 0, error: res.error };
+        }
       }
       for (const boy of DEFAULT_SALES_BOYS) {
-        await this.upsertSalesBoy(boy);
+        await this.upsertSalesBoy(boy, adminPin);
       }
       return { success: count > 0, count };
-    } catch (e) {
-      return { success: false, count: 0 };
+    } catch (e: any) {
+      return { success: false, count: 0, error: e.message };
     }
   },
 };

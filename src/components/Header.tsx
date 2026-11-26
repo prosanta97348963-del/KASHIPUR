@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { SalesBoy, CompanySettings } from '../types';
-import { ShoppingBag, History, Shield, User, Wifi, WifiOff, Store, LogOut, Smartphone } from 'lucide-react';
+import { ShoppingBag, History, Shield, User, Wifi, WifiOff, Store, LogOut, Smartphone, Database } from 'lucide-react';
 
 interface HeaderProps {
   currentTab: 'order' | 'history' | 'admin';
@@ -12,6 +12,8 @@ interface HeaderProps {
   isAdminAuthenticated: boolean;
   onExitAdmin: () => void;
   onOpenInstallModal?: () => void;
+  onOpenSupabaseModal?: () => void;
+  supabaseConnected?: boolean;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -24,6 +26,8 @@ export const Header: React.FC<HeaderProps> = ({
   isAdminAuthenticated,
   onExitAdmin,
   onOpenInstallModal,
+  onOpenSupabaseModal,
+  supabaseConnected = false,
 }) => {
   const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
 
@@ -79,6 +83,26 @@ export const Header: React.FC<HeaderProps> = ({
 
         {/* Right side: Salesman Profile & Optional Quick Actions */}
         <div className="flex items-center space-x-1.5">
+          {/* Cloud Database Status / Connect Button */}
+          {onOpenSupabaseModal && (
+            <button
+              type="button"
+              onClick={onOpenSupabaseModal}
+              className={`p-1.5 rounded-lg transition-colors flex items-center ${
+                supabaseConnected
+                  ? 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100'
+                  : 'text-amber-700 bg-amber-50 hover:bg-amber-100'
+              }`}
+              title={
+                supabaseConnected
+                  ? 'Supabase Cloud Connected'
+                  : 'Supabase Cloud Offline (Click to connect)'
+              }
+            >
+              <Database className="w-4 h-4" />
+            </button>
+          )}
+
           {/* Quick Install APK button */}
           {onOpenInstallModal && (
             <button
